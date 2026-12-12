@@ -587,8 +587,8 @@ func (u *Updater) writeDirectory(start int64) error {
 			eb.uint64(uint64(h.offset))
 			h.Extra = append(h.Extra, buf[:]...)
 		} else {
-			b.uint32(h.CompressedSize)
-			b.uint32(h.UncompressedSize)
+			b.uint32(uint32(h.CompressedSize64))
+			b.uint32(uint32(h.UncompressedSize64))
 		}
 
 		b.uint16(uint16(len(h.Name)))

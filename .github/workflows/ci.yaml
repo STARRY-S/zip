@@ -10,11 +10,13 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.24.X'
+          go-version: '1.27.X'
       - name: Unit test
+        env:
+          TEMP_DIR: "/var/tmp"
         run: |
           go test -count=1 -v ./...

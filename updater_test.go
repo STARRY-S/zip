@@ -13,10 +13,18 @@ import (
 	"time"
 )
 
-const (
-	// For testing zip64 large files, needs at least 10G disk spaces
-	TEMP_DIR = "/var/tmp"
-)
+// For testing zip64 large files, needs at least 10G disk spaces
+const DefaultTempDir = "/tmp"
+
+var TEMP_DIR string
+
+func init() {
+	TEMP_DIR = os.Getenv("TEMP_DIR")
+	if TEMP_DIR == "" {
+		TEMP_DIR = DefaultTempDir
+	}
+	fmt.Printf("TEMP DIR: %v\n", TEMP_DIR)
+}
 
 var overwriteTestsOriginal = []WriteTest{
 	{
@@ -328,6 +336,7 @@ func TestUpdaterOverwriteZip64(t *testing.T) {
 		return
 	}
 
+	// Update(append) zip file with same size file (1GB)
 	u, err := NewUpdater(f)
 	if err != nil {
 		t.Error(err)
@@ -387,6 +396,86 @@ func TestUpdaterOverwriteZip64(t *testing.T) {
 		h := sha256.New()
 		for {
 			n, err := rc.Read(buffer)
+			rc.Close()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				t.Error(err)
+				return
+			}
+			h.Write(buffer[:n])
+		}
+		s := fmt.Sprintf("%x", h.Sum(nil))
+		if sha256sums[i] != s {
+			t.Errorf("sha256sum mismatch for file %q: expected %q != actual %q",
+				file.Name, sha256sums[i], s)
+			return
+		}
+		t.Logf("file %q sha256sum %q pass", file.Name, s)
+	}
+
+	// Update(append) zip file with small file (1KB)
+	u, err = NewUpdater(f)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+
+	smallFileContent := "Hello World!\n"
+	filename := tmpFiles[0]
+	t.Logf("replace %v with small file to zip", filename)
+	start := time.Now()
+	writer, err := u.AppendHeader(&FileHeader{
+		Name:   filename,
+		Method: Store,
+	}, APPEND_MODE_OVERWRITE)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	end := time.Now()
+	t.Logf("rewind data of file %q spent: %v", filename, end.Sub(start))
+	start = time.Now()
+	if _, err := writer.Write([]byte(smallFileContent)); err != nil {
+		t.Error(err)
+	}
+	end = time.Now()
+	t.Logf("write data of file %q spent: %v", filename, end.Sub(start))
+
+	u.Close()
+
+	// The replaced files in zip archive should same with the original one
+	size, err = f.Seek(0, io.SeekEnd)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Error(err)
+		return
+	}
+	r, err = NewReader(f, size)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+
+	sha256sums = sha256sums[1:]
+	h := sha256.New()
+	h.Write([]byte(smallFileContent))
+	sha256sums = append(sha256sums, fmt.Sprintf("%x", h.Sum(nil)))
+	for i, file := range r.File {
+		rc, err := file.Open()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var buffer = make([]byte, bufferSize)
+		h := sha256.New()
+		for {
+			n, err := rc.Read(buffer)
+			rc.Close()
 			if err != nil {
 				if errors.Is(err, io.EOF) {
 					break
