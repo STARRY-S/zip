@@ -8,13 +8,22 @@ on:
 
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version:
+          - '1.23.X'
+          - '1.24.X'
+          - '1.25.X'
+          - '1.26.X'
+          - '1.27.X'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Setup Go
+      - name: Setup Go ${{ matrix.go-version }}
         uses: actions/setup-go@v7
         with:
-          go-version: '1.27.X'
+          go-version: ${{ matrix.go-version }}
       - name: Unit test
         env:
           TEMP_DIR: "/var/tmp"
