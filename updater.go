@@ -1,6 +1,7 @@
 package zip
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -450,7 +451,6 @@ func (u *Updater) removeFile(dirIndex int) (int64, error) {
 	// Update the file header offset in directory record.
 	for i := dirIndex; i < len(u.dir); i++ {
 		u.dir[i].offset -= uint64(size)
-		u.dir[i].Extra = nil // Will re-generate zip64 extra data when calling
 	}
 	return wp, nil
 }
@@ -559,7 +559,11 @@ func (u *Updater) writeDirectory(start int64) error {
 		}
 		start = u.dirOffset
 	}
+
 	for _, h := range u.dir {
+		// Strip existing zip64 Extra before writing new zip64 Extra data
+		h.Extra = stripZip64Extra(h.Extra)
+
 		var buf []byte = make([]byte, directoryHeaderLen)
 		b := writeBuf(buf)
 		b.uint32(uint32(directoryHeaderSignature))
@@ -673,6 +677,37 @@ func (u *Updater) writeDirectory(start int64) error {
 		return err
 	}
 	return nil
+}
+
+func stripZip64Extra(extra []byte) []byte {
+	if len(extra) == 0 {
+		return extra
+	}
+
+	out := make([]byte, 0, len(extra))
+	i := 0
+	for i+4 <= len(extra) {
+		tag := binary.LittleEndian.Uint16(extra[i : i+2])
+		size := int(binary.LittleEndian.Uint16(extra[i+2 : i+4]))
+		next := i + 4 + size
+
+		if next > len(extra) {
+			out = append(out, extra[i:]...)
+			return out
+		}
+
+		if tag != zip64ExtraID {
+			out = append(out, extra[i:next]...)
+		}
+
+		i = next
+	}
+
+	if i < len(extra) {
+		out = append(out, extra[i:]...)
+	}
+
+	return out
 }
 
 func sortDirectoryFunc(a, b *header) int {

@@ -2,6 +2,7 @@ package zip
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -396,7 +397,6 @@ func TestUpdaterOverwriteZip64(t *testing.T) {
 		h := sha256.New()
 		for {
 			n, err := rc.Read(buffer)
-			rc.Close()
 			if err != nil {
 				if errors.Is(err, io.EOF) {
 					break
@@ -406,6 +406,7 @@ func TestUpdaterOverwriteZip64(t *testing.T) {
 			}
 			h.Write(buffer[:n])
 		}
+		rc.Close()
 		s := fmt.Sprintf("%x", h.Sum(nil))
 		if sha256sums[i] != s {
 			t.Errorf("sha256sum mismatch for file %q: expected %q != actual %q",
@@ -443,7 +444,10 @@ func TestUpdaterOverwriteZip64(t *testing.T) {
 	end = time.Now()
 	t.Logf("write data of file %q spent: %v", filename, end.Sub(start))
 
-	u.Close()
+	if err := u.Close(); err != nil {
+		t.Error(err)
+		return
+	}
 
 	// The replaced files in zip archive should same with the original one
 	size, err = f.Seek(0, io.SeekEnd)
@@ -475,7 +479,6 @@ func TestUpdaterOverwriteZip64(t *testing.T) {
 		h := sha256.New()
 		for {
 			n, err := rc.Read(buffer)
-			rc.Close()
 			if err != nil {
 				if errors.Is(err, io.EOF) {
 					break
@@ -485,6 +488,7 @@ func TestUpdaterOverwriteZip64(t *testing.T) {
 			}
 			h.Write(buffer[:n])
 		}
+		rc.Close()
 		s := fmt.Sprintf("%x", h.Sum(nil))
 		if sha256sums[i] != s {
 			t.Errorf("sha256sum mismatch for file %q: expected %q != actual %q",
@@ -678,5 +682,58 @@ func TestDirectorySizeShrinked(t *testing.T) {
 		}
 		// t.Logf("file %q passed", f.Name)
 		rc.Close()
+	}
+}
+
+func makeExtraBlock(tag uint16, payload []byte) []byte {
+	buf := make([]byte, 4+len(payload))
+	binary.LittleEndian.PutUint16(buf[0:2], tag)
+	binary.LittleEndian.PutUint16(buf[2:4], uint16(len(payload)))
+	copy(buf[4:], payload)
+	return buf
+}
+
+func Test_stripZip64Extra(t *testing.T) {
+	out := stripZip64Extra(nil)
+	if len(out) != 0 {
+		t.Error("expected empty Extra data")
+	}
+
+	out = stripZip64Extra([]byte{})
+	if len(out) != 0 {
+		t.Error("expected empty Extra data")
+	}
+
+	extra := []byte{0x01, 0x02}
+	out = stripZip64Extra(extra)
+	if len(out) != 2 || out[0] != 0x01 || out[1] != 0x02 {
+		t.Error("invalid extra data should not be striped")
+	}
+
+	extra = makeExtraBlock(zip64ExtraID, []byte{0, 0x0a})
+	out = stripZip64Extra(extra)
+	if len(out) != 0 {
+		t.Error("expected empty Extra data")
+	}
+
+	extra = makeExtraBlock(unixExtraID, []byte{0x0a, 0x0a})
+	extra = append(extra, makeExtraBlock(zip64ExtraID, []byte{0x00, 0x0a})...)
+	extra = append(extra, 0x0a, 0x0b)
+	out = stripZip64Extra(extra)
+
+	expected := []byte{
+		unixExtraID, 0x00,
+		0x02, 0x00,
+		0x0a, 0x0a,
+		0x0a, 0x0b,
+	}
+	if len(out) != len(expected) {
+		t.Fatalf("invalid striped extra data")
+	}
+	for i := range out {
+		if out[i] != expected[i] {
+			t.Errorf("invalid extra[%v]: expected %x, got %x",
+				i, expected[i], out[i])
+		}
 	}
 }
