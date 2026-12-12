@@ -5,6 +5,9 @@ on:
   push:
     tags-ignore: [ '**' ]
     branches: [ '**' ]
+  schedule:
+    - cron: '17 2 * * *' # UTC 02:17 everyday
+  workflow_dispatch:
 
 jobs:
   test:
