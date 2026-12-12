@@ -131,7 +131,7 @@ func (u *Updater) init(size int64) error {
 		return err
 	}
 	u.baseOffset = baseOffset
-	u.dirOffset = int64(end.directoryOffset)
+	u.dirOffset = baseOffset + int64(end.directoryOffset)
 	// Since the number of directory records is not validated, it is not
 	// safe to preallocate r.File without first checking that the specified
 	// number of files is reasonable, since a malformed archive may
