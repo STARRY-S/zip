@@ -172,6 +172,10 @@ func (u *Updater) init(size int64) error {
 		return err
 	}
 
+	if _, err = u.rw.Seek(u.dirOffset, io.SeekStart); err != nil {
+		return err
+	}
+
 	// Ensure the directory record is ordered by file header offset.
 	slices.SortFunc(u.dir, sortDirectoryFunc)
 	for _, d := range u.dir {
