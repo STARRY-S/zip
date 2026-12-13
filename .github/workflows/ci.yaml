@@ -19,8 +19,6 @@ concurrency:
 jobs:
   test:
     name: Go test ${{ matrix.go-version }}
-    env:
-      TEMP_DIR: "/var/tmp"
     strategy:
       fail-fast: false
       matrix:
@@ -37,9 +35,17 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
+      - name: Setup tmpfs
+        run: |
+          sudo mkdir -p /mnt/ramdisk
+          sudo mount -t tmpfs -o size=6G tmpfs /mnt/ramdisk
+          sudo chmod 1777 /mnt/ramdisk
+          df -h /mnt/ramdisk
       - name: Tests
         run: |
           go test -race -count=1 -v ./...
       - name: Zip64 Tests
+        env:
+          TEMP_DIR: "/mnt/ramdisk"
         run: |
           go test -tags=zip64 -count=1 -v -run TestUpdaterOverwriteZip64  ./...
