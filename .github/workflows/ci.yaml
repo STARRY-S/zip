@@ -9,8 +9,18 @@ on:
     - cron: '17 2 * * *' # UTC 02:17 everyday
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
+    name: Go test ${{ matrix.go-version }}
+    env:
+      TEMP_DIR: "/var/tmp"
     strategy:
       fail-fast: false
       matrix:
@@ -27,8 +37,9 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
-      - name: Unit test
-        env:
-          TEMP_DIR: "/var/tmp"
+      - name: Tests
         run: |
-          go test -count=1 -v ./...
+          go test -race -count=1 -v ./...
+      - name: Zip64 Tests
+        run: |
+          go test -tags=zip64 -count=1 -v -run TestUpdaterOverwriteZip64  ./...
