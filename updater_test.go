@@ -266,36 +266,45 @@ func TestUpdateComment(t *testing.T) {
 				}
 			}()
 			w := NewWriter(f)
-			if err := w.SetComment(test.comment); err != nil {
+			if err := w.SetComment(strings.Repeat("x", 100)); err != nil {
+				t.Fatalf("SetComment: unexpected error %v", err)
+			}
+			fileComment := strings.Repeat("a", 100)
+			fw, err := w.CreateHeader(&FileHeader{
+				Name:    "1.txt",
+				Comment: fileComment,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fw.Write([]byte("123"))
+
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Update zip file header
+			u, err := NewUpdater(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := u.SetComment(test.comment); err != nil {
 				if test.ok {
-					t.Fatalf("SetComment: unexpected error %v", err)
+					t.Fatalf("updater.SetComment: unexpected error %v", err)
 				}
 				return
 			} else {
 				if !test.ok {
-					t.Fatalf("SetComment: unexpected success, want error")
+					t.Fatalf("updater.SetComment: unexpected success, want error")
 				}
 			}
-
-			if err := w.Close(); test.ok == (err != nil) {
+			if err := u.Close(); err != nil {
 				t.Fatal(err)
-			}
-
-			if w.closed != test.ok {
-				t.Fatalf("Writer.closed: got %v, want %v", w.closed, test.ok)
-			}
-
-			// skip read test in failure cases
-			if !test.ok {
-				return
 			}
 
 			// read it back
 			size, err := f.Seek(0, io.SeekEnd)
 			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err = f.Seek(0, io.SeekStart); err != nil {
 				t.Fatal(err)
 			}
 			r, err := NewReader(f, size)
@@ -304,6 +313,28 @@ func TestUpdateComment(t *testing.T) {
 			}
 			if r.Comment != test.comment {
 				t.Fatalf("Reader.Comment: got %v, want %v", r.Comment, test.comment)
+			}
+			if len(r.File) != 1 {
+				t.Fatal("should have 1 file in zip")
+			}
+			zipFile := r.File[0]
+			if zipFile.Name != "1.txt" {
+				t.Fatal("zip filename mismatch")
+			}
+			if zipFile.Comment != fileComment {
+				t.Fatal("zip file comment mismatch")
+			}
+			rc, err := zipFile.Open()
+			if err != nil {
+				t.Fatal("failed to open zip file")
+			}
+			zipFileContent, err := io.ReadAll(rc)
+			if err != nil {
+				t.Fatal("failed to read zip file")
+			}
+			rc.Close()
+			if string(zipFileContent) != "123" {
+				t.Fatal("zip file content mismatch")
 			}
 		})
 	}
