@@ -1,14 +1,101 @@
 package zip
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+type testZipEntry struct {
+	name     string
+	data     string
+	method   uint16
+	modified time.Time
+	extra    []byte
+	comment  string
+}
+
+func createTestZip(f *os.File, comment string, entries ...testZipEntry) error {
+	zw := NewWriter(f)
+	if err := zw.SetComment(comment); err != nil {
+		return err
+	}
+
+	for _, e := range entries {
+		fh := &FileHeader{
+			Name:     e.name,
+			Method:   e.method,
+			Modified: e.modified,
+			Extra:    e.extra,
+			Comment:  e.comment,
+		}
+		fw, err := zw.CreateHeader(fh)
+		if err != nil {
+			return err
+		}
+		if !strings.HasSuffix(e.name, "/") {
+			if _, err := io.WriteString(fw, e.data); err != nil {
+				return err
+			}
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func assertZipFiles(
+	f *os.File,
+	expectedComment string,
+	expectedFiles map[string]string,
+) (*Reader, error) {
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, fmt.Errorf("seek: %w", err)
+	}
+
+	r, err := NewReader(f, size)
+	if err != nil {
+		return nil, fmt.Errorf("new reader: %w", err)
+	}
+	if r.Comment != expectedComment {
+		return nil, fmt.Errorf("comment expected: %q, actual %q",
+			expectedComment, r.Comment)
+	}
+	if len(r.File) != len(expectedFiles) {
+		return nil, fmt.Errorf("expected file count %v, actual %v",
+			len(expectedFiles), len(r.File))
+	}
+	for _, zf := range r.File {
+		expectedData, ok := expectedFiles[zf.Name]
+		if !ok {
+			return nil, fmt.Errorf("file %q not found in zip", zf.Name)
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return nil, fmt.Errorf("failed to open zip file %q: %w",
+				zf.Name, err)
+		}
+		content, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			return nil, fmt.Errorf("failed to read zip file %q", zf.Name)
+		}
+		if string(content) != expectedData {
+			return nil, fmt.Errorf("zip file %q content mismatch", zf.Name)
+		}
+	}
+	return r, nil
+}
 
 var overwriteTestsOriginal = []WriteTest{
 	{
@@ -505,5 +592,191 @@ func Test_stripZip64Extra(t *testing.T) {
 			t.Errorf("invalid extra[%v]: expected %x, got %x",
 				i, expected[i], out[i])
 		}
+	}
+}
+
+func TestUpdaterPrefixedZip(t *testing.T) {
+	f, err := os.Open("testdata/test-prefix.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr, err := NewReader(f, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existingFile := zr.File[0].Name
+	baseOffset := zr.baseOffset
+	if baseOffset <= 0 {
+		t.Fatal("invalid baseOffset")
+	}
+
+	nf, err := os.Create(filepath.Join(os.TempDir(), "test-prefix.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(nf.Name())
+	defer nf.Close()
+
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(nf, f); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update temporary prefixed zip file
+	zu, err := NewUpdater(nf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Append new file
+	w, err := zu.AppendHeader(&FileHeader{
+		Name:     "1.txt",
+		Comment:  strings.Repeat("x", 100),
+		Modified: time.Date(2000, 1, 1, 1, 1, 1, 0, time.UTC),
+	}, APPEND_MODE_OVERWRITE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, strings.Repeat("x", 100)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace existing file
+	w, err = zu.AppendHeader(&FileHeader{
+		Name:     existingFile,
+		Comment:  strings.Repeat("b", 100),
+		Modified: time.Date(2000, 1, 1, 1, 1, 1, 0, time.UTC),
+	}, APPEND_MODE_OVERWRITE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, strings.Repeat("b", 100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zu.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	expectedFiles := map[string]string{}
+	for i, f := range zr.File {
+		if i == 0 {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectedFiles[f.Name] = string(b)
+		rc.Close()
+	}
+	expectedFiles[existingFile] = strings.Repeat("b", 100)
+	expectedFiles["1.txt"] = strings.Repeat("x", 100)
+	if _, err := assertZipFiles(nf, zr.Comment, expectedFiles); err != nil {
+		t.Fatal(err)
+	}
+
+	expectedPrefixBuffer := make([]byte, baseOffset)
+	actualPrefixBuffer := make([]byte, baseOffset)
+
+	if _, err := f.ReadAt(expectedPrefixBuffer, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nf.ReadAt(actualPrefixBuffer, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(expectedPrefixBuffer, actualPrefixBuffer) {
+		t.Fatal("prefix data mismatch")
+	}
+}
+
+func TestUpdaterPreserveExtra(t *testing.T) {
+	f, err := os.Create(filepath.Join(os.TempDir(), "test.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+
+	if err := createTestZip(f, "test comment", []testZipEntry{
+		{
+			name: "a.txt",
+			data: strings.Repeat("a", 100),
+		},
+		{
+			name:     "b.txt",
+			modified: time.Date(2000, 12, 31, 12, 34, 55, 0, time.UTC),
+			extra:    makeExtraBlock(0x9999, []byte("custom extra")),
+			data:     strings.Repeat("b", 100),
+		},
+	}...); err != nil {
+		t.Fatal(err)
+	}
+
+	zu, err := NewUpdater(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aw, err := zu.AppendHeader(&FileHeader{
+		Name: "a.txt",
+	}, APPEND_MODE_OVERWRITE)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.WriteString(aw, "aaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zu.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	expectedZipFiles := map[string]string{
+		"a.txt": "aaa",
+		"b.txt": strings.Repeat("b", 100),
+	}
+	zr, err := assertZipFiles(f, "test comment", expectedZipFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(zr.File) != 2 {
+		t.Fatal("updated zip should have 2 files")
+	}
+	bf := zr.File[0]
+	if !bf.Modified.Equal(time.Date(2000, 12, 31, 12, 34, 55, 0, time.UTC)) {
+		t.Fatal("updated zip file extra filed time damaged")
+	}
+	if !bytes.Contains(bf.Extra, makeExtraBlock(0x9999, []byte("custom extra"))) {
+		t.Fatal("updated zip file extra field custom data damaged")
+	}
+
+	// Re-open zip file with updater
+	zu, err = NewUpdater(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zu.SetComment("hello world")
+	if err := zu.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	zr, err = assertZipFiles(f, "hello world", expectedZipFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Ensure updater close will not change extra field
+	if !bytes.Equal(zr.File[0].Extra, bf.Extra) {
+		t.Fatal("updater re-close makes extra field mismatch")
 	}
 }
