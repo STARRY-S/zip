@@ -227,9 +227,7 @@ func (u *Updater) prepare(fh *FileHeader) error {
 		if err != nil {
 			return err
 		}
-		if u.dirOffset < offset {
-			u.dirOffset = offset
-		}
+		u.dirOffset = offset
 	}
 	if len(u.dir) > 0 && u.dir[len(u.dir)-1].FileHeader == fh {
 		// See https://golang.org/issue/11144 confusion.
@@ -395,9 +393,7 @@ func (u *Updater) AppendHeader(fh *FileHeader, mode AppendMode) (io.Writer, erro
 	if err != nil {
 		return nil, err
 	}
-	if u.dirOffset < offset {
-		u.dirOffset = offset
-	}
+	u.dirOffset = offset
 
 	return ow, nil
 }
@@ -456,6 +452,7 @@ func (u *Updater) removeFile(dirIndex int) (int64, error) {
 	for i := dirIndex; i < len(u.dir); i++ {
 		u.dir[i].offset -= uint64(size)
 	}
+	u.dirOffset = wp
 	return wp, nil
 }
 
@@ -508,20 +505,27 @@ func (u *Updater) Close() error {
 		return err
 	}
 	if fileEndOffset > currentOffset {
-		// https://github.com/STARRY-S/zip/issues/3
-		// The directory record is not at the end of the file, re-write the
-		// directory record to ensure that the record is at the end of the file.
-		offset := fileEndOffset - currentOffset
-		if start < u.dirOffset {
-			u.dirOffset += offset
-		} else {
-			u.dirOffset = start + offset
+		type truncater interface {
+			Truncate(size int64) error
 		}
-		_, err = u.rw.Seek(start, io.SeekStart)
-		if err != nil {
+		if t, ok := u.rw.rws.(truncater); ok {
+			if err := t.Truncate(currentOffset); err != nil {
+				return err
+			}
+			_, err = u.rw.Seek(currentOffset, io.SeekStart)
 			return err
 		}
-		if err = u.writeDirectory(start); err != nil {
+
+		// The ReadWriteSeeker does not support Truncate. Zero-fill the
+		// gap and rewrite central directory at the end of the file.
+		gap := fileEndOffset - currentOffset
+		if _, err = u.rw.Seek(start, io.SeekStart); err != nil {
+			return err
+		}
+		if err = zeroFill(u.rw, gap); err != nil {
+			return fmt.Errorf("zip: zero fill: %w", err)
+		}
+		if err = u.writeDirectory(start + gap); err != nil {
 			return fmt.Errorf("zip: write directory: %w", err)
 		}
 	}
@@ -529,41 +533,6 @@ func (u *Updater) Close() error {
 }
 
 func (u *Updater) writeDirectory(start int64) error {
-	var err error
-	if start < u.dirOffset {
-		// Make data to `\0` between the last file and the diretory record.
-		// NOTE: this step is not mandatory but will make the file data clean.
-		var buffSize int64
-		var buffer []byte
-		size := u.dirOffset - start
-		if u.dirOffset-start > bufferSize {
-			buffer = make([]byte, bufferSize)
-			buffSize = bufferSize
-		} else {
-			buffer = make([]byte, size)
-			buffSize = size
-		}
-		var wp = start
-		_, err = u.rw.Seek(wp, io.SeekStart)
-		if err != nil {
-			return err
-		}
-		// Write `\0` in block size.
-		for wp < u.dirOffset-buffSize {
-			n, err := u.rw.Write(buffer)
-			if err != nil {
-				return err
-			}
-			wp += int64(n)
-		}
-		if wp < u.dirOffset {
-			if _, err := u.rw.Write(buffer[:u.dirOffset-wp]); err != nil {
-				return err
-			}
-		}
-		start = u.dirOffset
-	}
-
 	for _, h := range u.dir {
 		// Strip existing zip64 Extra before writing new zip64 Extra data
 		h.Extra = stripZip64Extra(h.Extra)
@@ -679,6 +648,21 @@ func (u *Updater) writeDirectory(start int64) error {
 	}
 	if _, err := io.WriteString(u.rw, u.comment); err != nil {
 		return err
+	}
+	return nil
+}
+
+func zeroFill(w io.Writer, size int64) error {
+	if size <= 0 {
+		return nil
+	}
+	buf := make([]byte, min(size, bufferSize))
+	for remaining := size; remaining > 0; {
+		n, err := w.Write(buf[:min(remaining, int64(len(buf)))])
+		if err != nil {
+			return err
+		}
+		remaining -= int64(n)
 	}
 	return nil
 }
