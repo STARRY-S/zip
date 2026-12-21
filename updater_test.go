@@ -780,3 +780,93 @@ func TestUpdaterPreserveExtra(t *testing.T) {
 		t.Fatal("updater re-close makes extra field mismatch")
 	}
 }
+
+func TestUpdaterTruncate(t *testing.T) {
+	run := func(t *testing.T, wrap func(*os.File) io.ReadWriteSeeker, truncate bool) {
+		f, err := os.Create(filepath.Join(t.TempDir(), "test.zip"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+
+		if err := createTestZip(f, "old comment",
+			testZipEntry{name: "a.txt", method: Store, data: strings.Repeat("a", 1<<20)}, // 1MB
+			testZipEntry{name: "b.txt", method: Store, data: "bbb"},
+		); err != nil {
+			t.Fatal(err)
+		}
+		origSize, err := f.Seek(0, io.SeekEnd)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		zu, err := NewUpdater(wrap(f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := zu.AppendHeader(&FileHeader{Name: "a.txt", Method: Store}, APPEND_MODE_OVERWRITE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, "aaa"); err != nil {
+			t.Fatal(err)
+		}
+		w, err = zu.AppendHeader(&FileHeader{Name: "c.txt", Method: Store}, APPEND_MODE_OVERWRITE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, "ccc"); err != nil {
+			t.Fatal(err)
+		}
+		if err := zu.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		curPos, err := f.Seek(0, io.SeekCurrent)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		expected := map[string]string{"a.txt": "aaa", "b.txt": "bbb", "c.txt": "ccc"}
+		zr, err := assertZipFiles(f, "old comment", expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, zf := range zr.File {
+			off, err := zf.DataOffset()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if off > 4096 {
+				t.Fatalf("file data offset %v too large", off)
+			}
+		}
+
+		newSize, err := f.Seek(0, io.SeekEnd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if newSize != curPos {
+			t.Fatal("should write at file end pos")
+		}
+		if truncate {
+			if newSize >= 4096 {
+				t.Fatalf("expected truncated size < 4096, got %d, orig %d",
+					newSize, origSize)
+			}
+		} else {
+			if newSize != origSize {
+				t.Fatalf("expected non-truncatable size %v, got %v", origSize, newSize)
+			}
+		}
+	}
+
+	t.Run("truncatable", func(t *testing.T) {
+		run(t, func(f *os.File) io.ReadWriteSeeker { return f }, true)
+	})
+	t.Run("non-truncatable", func(t *testing.T) {
+		run(t, func(f *os.File) io.ReadWriteSeeker { return &sectionReaderWriter{f} }, false)
+	})
+}
