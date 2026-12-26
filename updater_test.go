@@ -3,6 +3,7 @@ package zip
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -869,4 +870,138 @@ func TestUpdaterTruncate(t *testing.T) {
 	t.Run("non-truncatable", func(t *testing.T) {
 		run(t, func(f *os.File) io.ReadWriteSeeker { return &sectionReaderWriter{f} }, false)
 	})
+}
+
+func TestUpdaterAppendHeaderValidation(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "test.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+
+	if err := createTestZip(f, "comment",
+		testZipEntry{name: "a.txt", data: "orig-a"},
+		testZipEntry{name: "b.txt", data: "orig-b"},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	zu, err := NewUpdater(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	invalidCases := []struct {
+		name string
+		fh   *FileHeader
+		want error
+	}{
+		{
+			name: "invalid method",
+			fh:   &FileHeader{Name: "a.txt", Method: 999},
+			want: ErrAlgorithm,
+		},
+		{
+			name: "long name",
+			fh:   &FileHeader{Name: strings.Repeat("a", uint16max+1)},
+			want: errLongName,
+		},
+		{
+			name: "long extra after modified timestamp",
+			fh: &FileHeader{
+				Name:     "a.txt",
+				Modified: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+				Extra:    make([]byte, uint16max-4), // +9 bytes > uint16max
+			},
+			want: errLongExtra,
+		},
+		{
+			name: "long comment",
+			fh:   &FileHeader{Name: "a.txt", Comment: strings.Repeat("c", uint16max+1)},
+			want: errLongComment,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		if _, err := zu.AppendHeader(tc.fh, APPEND_MODE_OVERWRITE); err == nil {
+			t.Fatalf("%v: expected error, got nil", tc.name)
+		} else if !errors.Is(err, tc.want) {
+			t.Fatalf("%v: expected %v, got %v", tc.name, tc.want, err)
+		}
+	}
+
+	if err := zu.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Append after Close must fail and should not corrupt the archive.
+	if _, err := zu.AppendHeader(&FileHeader{
+		Name: "a.txt",
+	}, APPEND_MODE_OVERWRITE); err == nil {
+		t.Fatal("expected error when appending after Close")
+	}
+
+	if _, err := assertZipFiles(f, "comment", map[string]string{
+		"a.txt": "orig-a",
+		"b.txt": "orig-b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpdaterOverwriteDuplicates(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "test.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	if err := createTestZip(f, "",
+		testZipEntry{name: "dup.txt", data: "v1"},
+		testZipEntry{name: "keep.txt", data: "keep-data"},
+		testZipEntry{name: "dup.txt", data: "v2"},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Append a 3rd duplicate via APPEND_MODE_KEEP_ORIGINAL
+	zu, err := NewUpdater(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := zu.AppendHeader(&FileHeader{Name: "dup.txt"}, APPEND_MODE_KEEP_ORIGINAL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, "v3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zu.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Overwrite should remove all 3 previous dup.txt entries
+	zu, err = NewUpdater(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = zu.AppendHeader(&FileHeader{Name: "dup.txt"}, APPEND_MODE_OVERWRITE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, "final"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zu.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := assertZipFiles(f, "", map[string]string{
+		"dup.txt":  "final",
+		"keep.txt": "keep-data",
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

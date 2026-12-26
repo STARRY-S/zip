@@ -11,6 +11,11 @@ import (
 	"strings"
 )
 
+var (
+	errAlreadyClosed = errors.New("zip: updater already closed")
+	errLongComment   = errors.New("zip: FileHeader.Comment too long")
+)
+
 const bufferSize int64 = 1 << 20 // 1M
 
 // AppendMode specifies the way to append new file to existing zip archive.
@@ -246,7 +251,7 @@ func (u *Updater) prepare(fh *FileHeader) error {
 // write at the end of the archive file.
 func (u *Updater) AppendHeader(fh *FileHeader, mode AppendMode) (io.Writer, error) {
 	if u.closed {
-		return nil, errors.New("zip: updater already closed")
+		return nil, errAlreadyClosed
 	}
 	if err := u.prepare(fh); err != nil {
 		return nil, err
@@ -255,7 +260,7 @@ func (u *Updater) AppendHeader(fh *FileHeader, mode AppendMode) (io.Writer, erro
 		return nil, errLongName
 	}
 	if len(fh.Comment) > uint16max {
-		return nil, errors.New("zip: FileHeader.Comment too long")
+		return nil, errLongComment
 	}
 
 	// The ZIP format has a sad state of affairs regarding character encoding.
