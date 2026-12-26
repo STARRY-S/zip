@@ -244,42 +244,19 @@ func (u *Updater) prepare(fh *FileHeader) error {
 // If the file name of the [FileHeader] already exists in the zip file,
 // AppendHeader will remove the existing file data and the new file data will
 // write at the end of the archive file.
-//
-// It should be noted that the size of the newly appended file size should be
-// larger than the size of the replaced file. Especially when using the Deflate
-// compression method, the compressed data size should be larger than the
-// original file data size.
 func (u *Updater) AppendHeader(fh *FileHeader, mode AppendMode) (io.Writer, error) {
+	if u.closed {
+		return nil, errors.New("zip: updater already closed")
+	}
 	if err := u.prepare(fh); err != nil {
 		return nil, err
 	}
-
-	var err error
-	var offset int64 = -1
-	var existingDirIndex int = -1
-	if mode == APPEND_MODE_OVERWRITE {
-		for i, d := range u.dir {
-			if d.Name == fh.Name {
-				offset = int64(d.offset)
-				existingDirIndex = i
-				break
-			}
-		}
+	if len(fh.Name) > uint16max {
+		return nil, errLongName
 	}
-	if offset < 0 {
-		offset = u.dirOffset
+	if len(fh.Comment) > uint16max {
+		return nil, errors.New("zip: FileHeader.Comment too long")
 	}
-	if existingDirIndex >= 0 {
-		if offset, err = u.removeFile(existingDirIndex); err != nil {
-			return nil, err
-		}
-	}
-
-	// Seek the file offset.
-	if _, err := u.rw.Seek(offset, io.SeekStart); err != nil {
-		return nil, err
-	}
-	u.offset = offset
 
 	// The ZIP format has a sad state of affairs regarding character encoding.
 	// Officially, the name and comment fields are supposed to be encoded
@@ -336,6 +313,9 @@ func (u *Updater) AppendHeader(fh *FileHeader, mode AppendMode) (io.Writer, erro
 		eb.uint32(mt) // ModTime
 		fh.Extra = append(fh.Extra, mbuf[:]...)
 	}
+	if len(fh.Extra) > uint16max {
+		return nil, errLongExtra
+	}
 
 	var (
 		ow io.Writer
@@ -343,7 +323,6 @@ func (u *Updater) AppendHeader(fh *FileHeader, mode AppendMode) (io.Writer, erro
 	)
 	h := &header{
 		FileHeader: fh,
-		offset:     uint64(u.offset),
 	}
 	if strings.HasSuffix(fh.Name, "/") {
 		// Set the compression method to Store to ensure data length is truly zero,
@@ -381,19 +360,38 @@ func (u *Updater) AppendHeader(fh *FileHeader, mode AppendMode) (io.Writer, erro
 		fw.header = h
 		ow = fw
 	}
-	u.dir = append(u.dir, h)
-	// No need to re-sort u.dir here since the new created header is write
+
+	if mode == APPEND_MODE_OVERWRITE {
+		for i := len(u.dir) - 1; i >= 0; i-- {
+			if u.dir[i].Name == fh.Name {
+				if _, err := u.removeFile(i); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	// Seek to the end of the file data
+	offset := u.dirOffset
+	if _, err := u.rw.Seek(offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	u.offset = offset
+	h.offset = uint64(u.offset)
+
+	// No need to re-sort u.dir here since the new created header is written
 	// to the end of the files.
 	if err := writeHeader(u.rw, h); err != nil {
 		return nil, err
 	}
+	u.dir = append(u.dir, h)
 	// If we're creating a directory, fw is nil.
 	u.last = fw
-	offset, err = u.rw.offset()
+	endOffset, err := u.rw.offset()
 	if err != nil {
 		return nil, err
 	}
-	u.dirOffset = offset
+	u.dirOffset = endOffset
 
 	return ow, nil
 }
