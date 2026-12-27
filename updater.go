@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -102,15 +103,6 @@ func (s *sectionReaderWriter) offset() (int64, error) {
 	return s.rws.Seek(0, io.SeekCurrent)
 }
 
-type Directory struct {
-	FileHeader
-	offset int64 // header offset
-}
-
-func (d *Directory) HeaderOffset() int64 {
-	return d.offset
-}
-
 // Updater allows to modify & append files into an existing zip archive without
 // decompress the whole file.
 type Updater struct {
@@ -125,8 +117,8 @@ type Updater struct {
 	// Some JAR files are zip files with a prefix that is a bash script.
 	// The baseOffset field is the start of the zip file proper.
 	baseOffset int64
-	// dirOffset is the offset to write the directory record.
-	// Note that the dirOffset may not equal to the last file data end offset.
+	// dirOffset is the offset to write the directory record. It is the
+	// end offset of valid file data (where central directory starts).
 	dirOffset int64
 }
 
@@ -143,7 +135,7 @@ func NewUpdater(rws io.ReadWriteSeeker) (*Updater, error) {
 	if err = zu.init(size); err != nil && err != ErrInsecurePath {
 		return nil, err
 	}
-	return zu, nil
+	return zu, err
 }
 
 func (u *Updater) init(size int64) error {
@@ -199,15 +191,17 @@ func (u *Updater) init(size int64) error {
 
 	// Ensure the directory record is ordered by file header offset.
 	slices.SortFunc(u.dir, sortDirectoryFunc)
-	for _, d := range u.dir {
-		if d.Name == "" {
-			// Zip permits an empty file name field.
-			continue
-		}
-		// The zip specification states that names must use forward slashes,
-		// so consider any backslashes in the name insecure.
-		if !filepath.IsLocal(d.Name) || strings.Contains(d.Name, "\\") {
-			return ErrInsecurePath
+	if slices.Contains(strings.Split(os.Getenv("GODEBUG"), ","), "zipinsecurepath=0") {
+		for _, d := range u.dir {
+			if d.Name == "" {
+				// Zip permits an empty file name field.
+				continue
+			}
+			// The zip specification states that names must use forward slashes,
+			// so consider any backslashes in the name insecure.
+			if !filepath.IsLocal(d.Name) || strings.Contains(d.Name, "\\") {
+				return ErrInsecurePath
+			}
 		}
 	}
 	return nil
@@ -463,6 +457,16 @@ func (u *Updater) removeFile(dirIndex int) (int64, error) {
 	return wp, nil
 }
 
+// RegisterCompressor registers or overrides a custom compressor for a specific
+// method ID. If a compressor for a given method is not found, [Updater] will
+// default to looking up the compressor at the package level.
+func (u *Updater) RegisterCompressor(method uint16, comp Compressor) {
+	if u.compressors == nil {
+		u.compressors = make(map[uint16]Compressor)
+	}
+	u.compressors[method] = comp
+}
+
 func (u *Updater) compressor(method uint16) Compressor {
 	comp := u.compressors[method]
 	if comp == nil {
@@ -472,6 +476,9 @@ func (u *Updater) compressor(method uint16) Compressor {
 }
 
 func (u *Updater) SetComment(comment string) error {
+	if u.closed {
+		return errAlreadyClosed
+	}
 	if len(comment) > uint16max {
 		return errors.New("zip: Writer.Comment too long")
 	}
@@ -575,12 +582,22 @@ func (u *Updater) writeDirectory(start int64) error {
 			b.uint32(uint32(h.UncompressedSize64))
 		}
 
+		if len(h.Name) > uint16max {
+			return errLongName
+		}
+		if len(h.Extra) > uint16max {
+			return errLongExtra
+		}
+		if len(h.Comment) > uint16max {
+			return errLongComment
+		}
+
 		b.uint16(uint16(len(h.Name)))
 		b.uint16(uint16(len(h.Extra)))
 		b.uint16(uint16(len(h.Comment)))
 		b = b[4:] // skip disk number start and internal file attr (2x uint16)
 		b.uint32(h.ExternalAttrs)
-		if h.offset > uint32max {
+		if h.offset >= uint32max {
 			b.uint32(uint32max)
 		} else {
 			b.uint32(uint32(h.offset))
