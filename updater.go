@@ -44,27 +44,43 @@ func newSectionReaderWriter(rws io.ReadWriteSeeker) *sectionReaderWriter {
 	}
 }
 
-func (s *sectionReaderWriter) ReadAt(p []byte, offset int64) (int, error) {
+func (s *sectionReaderWriter) ReadAt(p []byte, offset int64) (n int, err error) {
+	if ra, ok := s.rws.(io.ReaderAt); ok {
+		return ra.ReadAt(p, offset)
+	}
 	currOffset, err := s.rws.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return 0, err
 	}
-	defer s.rws.Seek(currOffset, io.SeekStart)
-	_, err = s.rws.Seek(offset, io.SeekStart)
-	if err != nil {
+	defer func() {
+		if _, seekErr := s.rws.Seek(currOffset, io.SeekStart); err == nil {
+			err = seekErr
+		}
+	}()
+	if _, err = s.rws.Seek(offset, io.SeekStart); err != nil {
 		return 0, err
 	}
-	return s.rws.Read(p)
+	n, err = io.ReadFull(s.rws, p)
+	if err == io.ErrUnexpectedEOF {
+		err = io.EOF
+	}
+	return n, err
 }
 
 func (s *sectionReaderWriter) WriteAt(p []byte, offset int64) (n int, err error) {
+	if wa, ok := s.rws.(io.WriterAt); ok {
+		return wa.WriteAt(p, offset)
+	}
 	currOffset, err := s.rws.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return 0, err
 	}
-	defer s.rws.Seek(currOffset, io.SeekStart)
-	_, err = s.rws.Seek(offset, io.SeekStart)
-	if err != nil {
+	defer func() {
+		if _, seekErr := s.rws.Seek(currOffset, io.SeekStart); err == nil {
+			err = seekErr
+		}
+	}()
+	if _, err = s.rws.Seek(offset, io.SeekStart); err != nil {
 		return 0, err
 	}
 	return s.rws.Write(p)
@@ -412,41 +428,29 @@ func (u *Updater) removeFile(dirIndex int) (int64, error) {
 	} else {
 		end = int64(u.dir[dirIndex+1].offset)
 	}
+	if end < start || end > u.dirOffset {
+		return 0, ErrFormat
+	}
+
 	// size is the file header and compressed data size.
 	var size = end - start
 
-	// Allocate buffer to rewind file data.
-	var buffer = make([]byte, bufferSize)
 	var rp int64 = end   // read point
 	var wp int64 = start // write point
-	// Rewind data in buffer size block.
-	for rp < u.dirOffset-bufferSize {
-		n, err := u.rw.ReadAt(buffer, rp)
-		if err != nil {
-			return 0, fmt.Errorf("zip: rewind data: ReadAt: %w", err)
-		}
-		_, err = u.rw.WriteAt(buffer[:n], wp)
-		if err != nil {
-			return 0, fmt.Errorf("zip: rewind data: WriteAt: %w", err)
-		}
-		rp += int64(n)
-		wp += int64(n)
-	}
-	// Rewind remaining data that smaller than the buffer size block.
 	if rp < u.dirOffset {
-		n, err := u.rw.ReadAt(buffer[:u.dirOffset-rp], rp)
-		if err != nil {
-			return 0, fmt.Errorf("zip: rewind data: ReadAt: %w", err)
-		}
-		_, err = u.rw.WriteAt(buffer[:n], wp)
-		if err != nil {
-			return 0, fmt.Errorf("zip: rewind data: ReadAt: %w", err)
-		}
-		rp += int64(n)
-		wp += int64(n)
-		// assert: rewind data before directory record
-		if rp != u.dirOffset {
-			return 0, errors.New("zip: rewind data: read data before directory failed")
+		// Allocate buffer to rewind file data.
+		var buffer = make([]byte, min(bufferSize, u.dirOffset-rp))
+		for rp < u.dirOffset {
+			toRead := min(int64(len(buffer)), u.dirOffset-rp)
+			n, err := u.rw.ReadAt(buffer[:toRead], rp)
+			if err != nil {
+				return 0, fmt.Errorf("zip: rewind data: ReadAt: %w", err)
+			}
+			if _, err = u.rw.WriteAt(buffer[:n], wp); err != nil {
+				return 0, fmt.Errorf("zip: rewind data: WriteAt: %w", err)
+			}
+			rp += int64(n)
+			wp += int64(n)
 		}
 	}
 	// Remove deleted file directory record.

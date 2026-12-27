@@ -1005,3 +1005,61 @@ func TestUpdaterOverwriteDuplicates(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type shortReadWriteSeeker struct {
+	rws io.ReadWriteSeeker
+}
+
+func (s *shortReadWriteSeeker) Read(p []byte) (int, error) {
+	if len(p) > 7 {
+		p = p[:7]
+	}
+	// Only read 7 bytes each time
+	return s.rws.Read(p)
+}
+
+func (s *shortReadWriteSeeker) Write(p []byte) (int, error) {
+	return s.rws.Write(p)
+}
+
+func (s *shortReadWriteSeeker) Seek(offset int64, whence int) (int64, error) {
+	return s.rws.Seek(offset, whence)
+}
+
+func TestUpdaterShortRead(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "test.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+
+	if err := createTestZip(f, "short read comment",
+		testZipEntry{name: "a.txt", method: Store, data: strings.Repeat("a", 200)},
+		testZipEntry{name: "b.txt", method: Store, data: strings.Repeat("b", 150)},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	zu, err := NewUpdater(&shortReadWriteSeeker{rws: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := zu.AppendHeader(&FileHeader{Name: "a.txt", Method: Store}, APPEND_MODE_OVERWRITE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, "short"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zu.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := assertZipFiles(f, "short read comment", map[string]string{
+		"a.txt": "short",
+		"b.txt": strings.Repeat("b", 150),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
