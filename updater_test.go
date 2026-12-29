@@ -935,6 +935,10 @@ func TestUpdaterAppendHeaderValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := zu.SetComment("after close"); !errors.Is(err, errAlreadyClosed) {
+		t.Fatal("expect errAlreadyClosed")
+	}
+
 	// Append after Close must fail and should not corrupt the archive.
 	if _, err := zu.AppendHeader(&FileHeader{
 		Name: "a.txt",
@@ -1061,5 +1065,105 @@ func TestUpdaterShortRead(t *testing.T) {
 		"b.txt": strings.Repeat("b", 150),
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUpdaterRegisterCompressor(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "test.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+
+	if err := createTestZip(f, "", testZipEntry{name: "a.txt", data: "aaa"}); err != nil {
+		t.Fatal(err)
+	}
+
+	const customMethod uint16 = 999
+	called := false
+	zu, err := NewUpdater(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zu.RegisterCompressor(customMethod, func(w io.Writer) (io.WriteCloser, error) {
+		called = true
+		return &nopCloser{w}, nil
+	})
+	w, err := zu.AppendHeader(&FileHeader{Name: "custom.txt", Method: customMethod}, APPEND_MODE_OVERWRITE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, "custom data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zu.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("custom compressor not called")
+	}
+
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr, err := NewReader(f, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	zr.RegisterDecompressor(customMethod, io.NopCloser)
+	for _, zf := range zr.File {
+		if zf.Name != "custom.txt" {
+			continue
+		}
+		if found {
+			t.Fatal("found duplicate file")
+		}
+		found = true
+		rc, err := zf.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "custom data" {
+			t.Fatalf("unexpected file data: %v", string(got))
+		}
+	}
+	if !found {
+		t.Fatal("custom.txt not found in zip file")
+	}
+}
+
+func TestUpdaterInsecurePath(t *testing.T) {
+	f, err := os.Create(filepath.Join(t.TempDir(), "test.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+
+	if err := createTestZip(f, "", testZipEntry{name: "../evil.txt", data: "x"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default: no ErrInsecurePath
+	if _, err := NewUpdater(f); err != nil {
+		t.Fatalf("unexpected error without GODEBUG: %v", err)
+	}
+
+	// With multi-value GODEBUG containing zipinsecurepath=0
+	t.Setenv("GODEBUG", "http2debug=1,zipinsecurepath=0,foo=bar")
+	zu, err := NewUpdater(f)
+	if !errors.Is(err, ErrInsecurePath) {
+		t.Fatalf("expected ErrInsecurePath, got %v", err)
+	}
+	if zu == nil {
+		t.Fatal("expected non nil updater with ErrInsecurePath")
 	}
 }
