@@ -1,6 +1,7 @@
 package zip
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -158,14 +159,14 @@ func (u *Updater) init(size int64) error {
 	if _, err = u.rw.Seek(u.baseOffset+int64(end.directoryOffset), io.SeekStart); err != nil {
 		return err
 	}
-
+	br := bufio.NewReader(u.rw)
 	// The count of files inside a zip is truncated to fit in a uint16.
 	// Gloss over this by reading headers until we encounter
 	// a bad one, and then only report an ErrFormat or UnexpectedEOF if
 	// the file count modulo 65536 is incorrect.
 	for {
 		f := &File{zip: nil, zipr: u.rw}
-		err = readDirectoryHeader(f, u.rw)
+		err = readDirectoryHeader(f, br)
 		if err == ErrFormat || err == io.ErrUnexpectedEOF {
 			break
 		}
@@ -547,12 +548,13 @@ func (u *Updater) Close() error {
 }
 
 func (u *Updater) writeDirectory(start int64) error {
+	bw := bufio.NewWriter(u.rw)
 	for _, h := range u.dir {
 		// Strip existing zip64 Extra before writing new zip64 Extra data
 		h.Extra = stripZip64Extra(h.Extra)
 
-		var buf []byte = make([]byte, directoryHeaderLen)
-		b := writeBuf(buf)
+		var buf [directoryHeaderLen]byte
+		b := writeBuf(buf[:])
 		b.uint32(uint32(directoryHeaderSignature))
 		b.uint16(h.CreatorVersion)
 		b.uint16(h.ReaderVersion)
@@ -602,18 +604,21 @@ func (u *Updater) writeDirectory(start int64) error {
 		} else {
 			b.uint32(uint32(h.offset))
 		}
-		if _, err := u.rw.Write(buf); err != nil {
+		if _, err := bw.Write(buf[:]); err != nil {
 			return err
 		}
-		if _, err := io.WriteString(u.rw, h.Name); err != nil {
+		if _, err := bw.WriteString(h.Name); err != nil {
 			return err
 		}
-		if _, err := u.rw.Write(h.Extra); err != nil {
+		if _, err := bw.Write(h.Extra); err != nil {
 			return err
 		}
-		if _, err := io.WriteString(u.rw, h.Comment); err != nil {
+		if _, err := bw.WriteString(h.Comment); err != nil {
 			return err
 		}
+	}
+	if err := bw.Flush(); err != nil {
+		return err
 	}
 	end, err := u.rw.offset()
 	if err != nil {
@@ -646,7 +651,7 @@ func (u *Updater) writeDirectory(start int64) error {
 		b.uint64(uint64(end)) // relative offset of the zip64 end of central directory record
 		b.uint32(1)           // total number of disks
 
-		if _, err := u.rw.Write(buf[:]); err != nil {
+		if _, err := bw.Write(buf[:]); err != nil {
 			return err
 		}
 
@@ -667,13 +672,13 @@ func (u *Updater) writeDirectory(start int64) error {
 	b.uint32(uint32(size))           // size of directory
 	b.uint32(uint32(offset))         // start of directory
 	b.uint16(uint16(len(u.comment))) // byte size of EOCD comment
-	if _, err := u.rw.Write(buf[:]); err != nil {
+	if _, err := bw.Write(buf[:]); err != nil {
 		return err
 	}
-	if _, err := io.WriteString(u.rw, u.comment); err != nil {
+	if _, err := bw.WriteString(u.comment); err != nil {
 		return err
 	}
-	return nil
+	return bw.Flush()
 }
 
 func zeroFill(w io.Writer, size int64) error {

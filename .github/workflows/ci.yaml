@@ -43,6 +43,7 @@ jobs:
           df -h /mnt/ramdisk
       - name: Tests
         run: |
+          go vet ./...
           go test -race -count=1 -v ./...
       - name: Zip64 Tests
         env:

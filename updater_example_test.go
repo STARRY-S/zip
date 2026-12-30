@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/STARRY-S/zip"
@@ -12,7 +13,7 @@ import (
 func Test_Updater_Example(t *testing.T) {
 	// Prepare the temp zip archive.
 	// f, err := os.CreateTemp("", "test-*.zip")
-	f, err := os.Create("test.zip")
+	f, err := os.Create(filepath.Join(t.TempDir(), "test.zip"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +111,7 @@ func Test_Updater_Example(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(v, b) {
-			t.Fatalf("file %q filaed: expected %q, actual %q", f.Name, string(b), string(v))
+			t.Fatalf("file %q failed: expected %q, actual %q", f.Name, string(b), string(v))
 		}
 		t.Logf("read file %q data %q, pass", f.Name, string(v))
 	}
